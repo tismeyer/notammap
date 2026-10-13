@@ -9,16 +9,18 @@
  *
  * The map (client-side HTML/D3) makes ONE request to GET /notam-map/data
  * regardless of how many people are viewing it or how often they reload —
- * all the actual Aviation Edge calls happen here, on the schedule below.
+ * all the autorouter calls happen here, on the schedule below (since 2026-10-13;
+ * before that Aviation Edge, one call per airport).
  *
  * Deploy this alongside your other Railway services. Needs:
  *   - notam-alternates.js in the same folder
- *   - AVIATION_EDGE_API_KEY set as a Railway environment variable
+ *   - AR_EMAIL and AR_PASSWORD (the autorouter login the flightsheet uses) as Railway
+ *     environment variables; optional AR_TOKEN, AR_API, AR_NOTAM_API (see notam-alternates.js)
  */
 
 const express = require('express');
 const cron = require('node-cron');
-const { TAF_AIRPORTS, getAirportNotamStatus, loadAirportDb } = require('./notam-alternates');
+const { TAF_AIRPORTS, getAirportNotamStatus, fetchNotamsBatch, loadAirportDb } = require('./notam-alternates');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -40,33 +42,25 @@ async function refreshAll() {
   const db = await loadAirportDb();
   const results = {};
 
-  // Run sequentially in small batches to stay polite to the API rather than
-  // firing 121 requests simultaneously.
-  const BATCH_SIZE = 10;
+  // One autorouter request (paged) per batch of airports — about a dozen requests per refresh
+  const BATCH_SIZE = 15;
   for (let i = 0; i < TAF_AIRPORTS.length; i += BATCH_SIZE) {
     const batch = TAF_AIRPORTS.slice(i, i + BATCH_SIZE);
-    const batchResults = await Promise.all(
-      batch.map(async (icao) => {
-        try {
-          const status = await getAirportNotamStatus(icao);
-          const coords = db[icao];
-          return {
-            icao,
-            lat: coords ? coords[0] : null,
-            lon: coords ? coords[1] : null,
-            ...status,
-          };
-        } catch (e) {
-          console.warn(`[notam-map] Failed for ${icao}: ${e.message}`);
-          return null;
-        }
-      })
-    );
-    for (const r of batchResults) {
-      if (r) results[r.icao] = r;
+    let fetched;
+    try { fetched = await fetchNotamsBatch(batch); }
+    catch (e) { console.warn(`[notam-map] Batch ${batch[0]}… failed: ${e.message}`); continue; }
+    for (const icao of batch) {
+      try {
+        const status = await getAirportNotamStatus(icao, fetched[icao] || []);
+        const coords = db[icao];
+        results[icao] = { icao, lat: coords ? coords[0] : null, lon: coords ? coords[1] : null, ...status };
+      } catch (e) {
+        console.warn(`[notam-map] Failed for ${icao}: ${e.message}`);
+      }
     }
   }
 
+  if (!Object.keys(results).length) throw new Error('no airport could be refreshed; keeping the previous cache');
   cache = { updatedAt: new Date().toISOString(), airports: results };
   console.log(`[notam-map] Refresh complete: ${Object.keys(results).length}/${TAF_AIRPORTS.length} airports updated`);
 }

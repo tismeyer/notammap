@@ -6,19 +6,30 @@
  * For a given origin/destination ICAO pair:
  *   1. Finds the 6 nearest airports (from the curated TAF_AIRPORTS list,
  *      same list used by the flightsheet tool) to the great-circle route.
- *   2. Queries the Aviation Edge NOTAM API for each of those airports.
+ *   2. Queries the autorouter NOTAM API (Eurocontrol EAD data) for those airports.
  *   3. Filters down to NOTAMs that look like runway / movement-area closures.
  *   4. Returns an HTML block ready to append to the briefing email.
  *
  * Drop this file next to briefing.js and require() it from there.
- * Needs AVIATION_EDGE_API_KEY set as a Railway environment variable —
- * never hardcode the key in this file.
+ * Source since 2026-10-13: the autorouter NOTAM API (Eurocontrol EAD data), logged in with the
+ * owner's autorouter account like the flightsheet's GRAMET fetch. Railway environment variables:
+ *   AR_EMAIL, AR_PASSWORD   autorouter login (OAuth2 client credentials, token cached in memory)
+ *   AR_TOKEN                optional: a token entered by hand (used until autorouter rejects it)
+ *   AR_API                  optional: API base, default https://www.autorouter.aero/api
+ *                           (the token endpoint the flightsheet uses; the NOTAM endpoint is
+ *                           documented at https://api.autorouter.aero/v1.0/notam — set
+ *                           AR_NOTAM_API to that base if the default answers 404)
+ *   AR_NOTAM_API            optional: base of the NOTAM endpoint, default = AR_API
+ * Never hardcode credentials in this file.
  */
 
 const fetch = require('node-fetch');
 
 const R_EARTH_NM = 3440.065;
-const AVIATION_EDGE_KEY = process.env.AVIATION_EDGE_API_KEY;
+const AR_API = (process.env.AR_API || 'https://www.autorouter.aero/api').replace(/\/$/, '');
+const AR_NOTAM_API = (process.env.AR_NOTAM_API || AR_API).replace(/\/$/, '');
+const AR_EMAIL = process.env.AR_EMAIL || '';
+const AR_PASSWORD = process.env.AR_PASSWORD || '';
 
 // --- Curated candidate airports (from the TAFMap project) -----------------
 const TAF_AIRPORTS = [
@@ -208,24 +219,93 @@ const ICAO_TO_IATA = {
 
 function toIata(icao) {
   const iata = ICAO_TO_IATA[icao];
-  return iata ? iata : icao; // fall back to ICAO if unmapped
+  return iata ? iata : icao; // fall back to ICAO if unmapped (kept for the flightsheet)
 }
 
+// --- autorouter login (OAuth2 client credentials, one token kept in memory) -----------------
+// autorouter allows 20 active tokens per account, so the token is reused until it expires or
+// the API rejects it; AR_TOKEN (a token entered by hand) is used first, until rejected.
+const _ar = { tok: null, exp: 0, manualRejected: false };
+async function arToken(force) {
+  if (!force && _ar.tok && Date.now() < _ar.exp) return _ar.tok;
+  const manual = (process.env.AR_TOKEN || '').trim();
+  if (manual && !force && !_ar.manualRejected) { _ar.tok = manual; _ar.exp = Date.now() + 3600e3; return manual; }
+  if (!AR_EMAIL || !AR_PASSWORD) throw new Error('AR_EMAIL / AR_PASSWORD not set');
+  const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: AR_EMAIL, client_secret: AR_PASSWORD });
+  const res = await fetch(`${AR_API}/oauth2/token`, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 20000 });
+  const d = await res.json().catch(() => ({}));
+  if (!d.access_token) throw new Error(`autorouter auth failed: ${d.error_description || d.error || res.status}`);
+  _ar.tok = d.access_token; _ar.exp = Date.now() + (Number(d.expires_in) || 3600) * 1000 - 120e3;
+  console.log(`[notam] autorouter: new token, valid ${Math.round((Number(d.expires_in) || 3600) / 3600)} h`);
+  return _ar.tok;
+}
+
+// --- autorouter rows → the item shape the clients know -----------------------------------
+// The row carries the NOTAM fields separately (series, number, year, type, Q-line parts, items
+// A–G, validity as epoch seconds). The `condition` text is rebuilt in ICAO layout so the
+// Q-code categorisation below and the field parsers in TAFMAP / the flightsheet keep working.
+const str = v => v === null || v === undefined ? '' : Array.isArray(v) ? v.join(' ') : String(v);
+const PERM_FROM = 0x7fffffff;   // end validities at or beyond 2^31-1 are PERM
+function yymmddhhmm(sec) { const d = new Date(sec * 1000); const p = n => String(n).padStart(2, '0'); return `${p(d.getUTCFullYear() % 100)}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}`; }
+function garminDeg(v) { return Number(v) * 90 / (1 << 30); }
+function rowToItem(r) {
+  const start = Number(r.startvalidity) || 0, end = Number(r.endvalidity) || 0;
+  const perm = !end || end >= PERM_FROM;
+  const yy = String(Number(r.year) || new Date(start * 1000).getUTCFullYear()).slice(-2);
+  const number = `${str(r.series)}${String(str(r.number)).padStart(4, '0')}/${yy}`;
+  const q = `Q) ${str(r.fir)}/Q${str(r.code23)}${str(r.code45)}/${str(r.traffic)}/${str(r.purpose)}/${str(r.scope)}/${str(r.lower)}/${str(r.upper)}/`;
+  const c = perm ? 'PERM' : yymmddhhmm(end) + (r.estimation ? ' EST' : '');
+  const condition = [`${number} NOTAM${str(r.type) || 'N'}`, q, `A) ${str(r.itema)}`, `B) ${yymmddhhmm(start)}`, `C) ${c}`,
+    str(r.itemd) ? `D) ${str(r.itemd)}` : '', `E) ${str(r.iteme)}`, str(r.itemf) ? `F) ${str(r.itemf)}` : '', str(r.itemg) ? `G) ${str(r.itemg)}` : '']
+    .filter(Boolean).join(' ');
+  return {
+    number, condition, type: str(r.type) || 'N', qcode: (str(r.code23) + str(r.code45)).toLowerCase(),
+    startdateutc: new Date(start * 1000).toISOString(),
+    enddateutc: perm ? 'perm' : new Date(end * 1000).toISOString(),
+    location: str(r.itema), id: r.id,
+  };
+}
+
+// NOTAMs of several airports in one call (paged, 100 rows a page); rows in force now or
+// starting within the next LOOKAHEAD_H hours, cancellations and suppressed rows dropped.
+const LOOKAHEAD_H = 48;
+async function fetchNotamsBatch(icaos) {
+  const out = {}; icaos.forEach(i => { out[i] = []; });
+  if (!icaos.length) return out;
+  const now = Math.floor(Date.now() / 1000), horizon = now + LOOKAHEAD_H * 3600;
+  const itemas = encodeURIComponent(JSON.stringify(icaos));
+  for (let offset = 0, total = Infinity; offset < total; offset += 100) {
+    let res;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tok = await arToken(attempt === 1);
+      res = await fetch(`${AR_NOTAM_API}/notam?itemas=${itemas}&offset=${offset}&limit=100`, { headers: { Authorization: `Bearer ${tok}` }, timeout: 30000 });
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        if ((process.env.AR_TOKEN || '').trim() === tok) _ar.manualRejected = true;
+        console.warn(`[notam] autorouter ${res.status}, retrying with a fresh token`); continue;
+      }
+      break;
+    }
+    if (!res.ok) throw new Error(`autorouter NOTAM request failed: ${res.status}`);
+    const data = await res.json();
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    total = Number(data.total) || rows.length;
+    rows.forEach(r => {
+      if (r.suppressed || str(r.type) === 'C') return;
+      const start = Number(r.startvalidity) || 0, end = Number(r.endvalidity) || 0;
+      if ((end && end < now) || start > horizon) return;
+      const loc = str(r.itema).toUpperCase();
+      const icao = icaos.find(i => loc.split(/\s+/).includes(i)) || icaos.find(i => loc.includes(i));
+      if (!icao) return;
+      out[icao].push(rowToItem(r));
+    });
+    if (rows.length < 100) break;
+  }
+  if (process.env.NOTAM_DEBUG) console.log(`[notam-debug] ${icaos.join(' ')}: ` + icaos.map(i => `${i} ${out[i].length}`).join(', '));
+  return out;
+}
 async function fetchNotams(icaoCode) {
-  if (!AVIATION_EDGE_KEY) throw new Error('AVIATION_EDGE_API_KEY not set');
-  const code = toIata(icaoCode);
-  const url = `https://aviation-edge.com/v2/public/notams?key=${AVIATION_EDGE_KEY}&iata=${code}`;
-  const res = await fetch(url);
-  if (!res.ok) {
-    console.warn(`NOTAM fetch failed for ${icaoCode} (iata=${code}): ${res.status}`);
-    return [];
-  }
-  const data = await res.json();
-  const notams = Array.isArray(data) ? data : [];
-  if (process.env.NOTAM_DEBUG) {
-    console.log(`[notam-debug] ${icaoCode} (iata=${code}): ${notams.length} raw NOTAM(s) returned`);
-  }
-  return notams;
+  const r = await fetchNotamsBatch([icaoCode]);
+  return r[icaoCode] || [];
 }
 
 // Alert categories, each with its ICAO Q-code pattern(s) plus a plain-text
@@ -293,7 +373,7 @@ function extractQCode(text) {
 // a fallback for the rare NOTAM where no Q-code could be extracted at all.
 function categorize(notam) {
   const text = (notam.condition || '').toLowerCase();
-  const qcode = extractQCode(text);
+  const qcode = (notam.qcode && /^[a-z]{4}$/.test(notam.qcode) && notam.qcode !== 'xxxx') ? notam.qcode : extractQCode(text);
 
   if (qcode) {
     if (EXCLUDED_QCODES.includes(qcode)) return null; // taxiway-only — excluded
@@ -463,20 +543,20 @@ async function buildNotamBlocks(originIcao, destIcao, n = 6) {
 // --- Per-airport NOTAM status (for the map, not route-based) ---------------
 // Returns the four boolean flags plus the matching NOTAM items for one
 // airport, independent of any route — used by the NOTAM map's cache job.
-async function getAirportNotamStatus(icao) {
-  const notams = await fetchNotams(icao);
+async function getAirportNotamStatus(icao, prefetched) {
+  const notams = prefetched || await fetchNotams(icao);
   const flagged = notams
-    .filter((nt) => isActive(nt))
     .map((nt) => ({ ...nt, category: categorize(nt) }))
     .filter((nt) => nt.category !== null);
-
+  const now = flagged.filter((nt) => isActive(nt));   // the map flags: in force now
   return {
     icao,
-    runwayClosed: flagged.some((f) => f.category === 'Runway/movement area closed'),
-    ilsUs: flagged.some((f) => f.category === 'ILS/navaid unserviceable'),
-    minimaChanged: flagged.some((f) => f.category === 'Approach minima / DA-DH changed'),
-    missedApproachChanged: flagged.some((f) => f.category === 'Missed approach procedure changed'),
-    items: flagged.map((f) => ({ category: f.category, number: f.number, condition: f.condition })),
+    runwayClosed: now.some((f) => f.category === 'Runway/movement area closed'),
+    ilsUs: now.some((f) => f.category === 'ILS/navaid unserviceable'),
+    minimaChanged: now.some((f) => f.category === 'Approach minima / DA-DH changed'),
+    missedApproachChanged: now.some((f) => f.category === 'Missed approach procedure changed'),
+    // items: in force now or starting within 48 h (the clients check B) / C) / D) themselves)
+    items: flagged.map((f) => ({ category: f.category, number: f.number, condition: f.condition, startdateutc: f.startdateutc, enddateutc: f.enddateutc })),
   };
 }
 
@@ -853,6 +933,9 @@ module.exports = {
   buildNotamEmailHtml,
   getRouteNotams,
   getAirportNotamStatus,
+  fetchNotamsBatch,
+  rowToItem,
+  categorize,
   parseNotamFields,
   parseNotamItem,
   extractRunway,
